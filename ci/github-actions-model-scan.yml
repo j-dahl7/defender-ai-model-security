@@ -1,38 +1,51 @@
 name: AI Model Security Gate
 
 # Fail the build if any model artifact contains malware, unsafe operators,
-# or exposed secrets. Runs on every PR that touches the models/ directory.
+# or exposed secrets. This is an inactive template: copy it to
+# .github/workflows/model-scan.yml only after connecting the repository to
+# Defender for Cloud and setting the reviewed DEFENDER_CLI_SHA256 variable.
 
 on:
   pull_request:
     paths:
       - 'models/**'
-      - 'payloads/**'
+      - '.github/workflows/model-scan.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
-  id-token: write          # OIDC to Azure / Defender
-  pull-requests: write     # Post SARIF results as PR comments
   security-events: write   # Upload SARIF to GitHub Advanced Security
 
 jobs:
-  scan-models:
+  reject-untrusted-fork:
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Require a trusted maintainer branch
+        run: |
+          echo "Fork pull requests are outside this repository's Defender connector trust boundary."
+          echo "A maintainer must copy the commit to a branch in this repository and run the model gate."
+          exit 1
 
-      - name: Authenticate to Azure (OIDC)
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+  scan-models:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
 
       - name: Install Defender for Cloud CLI
+        env:
+          DEFENDER_CLI_SHA256: ${{ vars.DEFENDER_CLI_SHA256 }}
         run: |
+          if [[ ! "$DEFENDER_CLI_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::Set DEFENDER_CLI_SHA256 to the reviewed SHA-256 of the official Linux x64 Defender CLI binary."
+            exit 1
+          fi
           mkdir -p "$HOME/.local/bin"
-          curl -sL -o "$HOME/.local/bin/defender" https://aka.ms/defender-cli_linux-x64
+          curl --fail --silent --show-error --location \
+            --output "$HOME/.local/bin/defender" \
+            https://aka.ms/defender-cli_linux-x64
+          echo "${DEFENDER_CLI_SHA256,,}  $HOME/.local/bin/defender" | sha256sum --check --strict
           chmod +x "$HOME/.local/bin/defender"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -41,22 +54,44 @@ jobs:
         run: |
           mkdir -p sarif
           fail=0
+          scanned=0
           shopt -s nullglob
-          for model in models/*.pkl models/*.onnx models/*.pt models/*.h5 models/*.safetensors payloads/artifacts/*.pkl; do
+          for model in models/*.pkl models/*.onnx models/*.pt models/*.h5 models/*.safetensors; do
             [[ -e "$model" ]] || continue
+            scanned=$((scanned + 1))
             name=$(basename "$model")
             echo "::group::Scanning $name"
-            if ! defender scan model "$model" --modelscanner-Output "sarif/${name}.sarif"; then
-              echo "::error file=$model::Malicious or risky artifact detected"
+            sarif_file="sarif/${name}.sarif"
+            if ! defender scan model "$model" \
+              --modelscanner-Output "$sarif_file" \
+              --defender-break; then
+              echo "::error file=$model::Defender scan failed or reached its blocking threshold"
               fail=1
+            fi
+            if [[ ! -s "$sarif_file" ]]; then
+              echo "::error file=$model::Defender did not produce SARIF output"
+              fail=1
+            else
+              if ! finding_count=$(jq --exit-status --raw-output \
+                '[.runs[]?.results[]?] | length' "$sarif_file"); then
+                echo "::error file=$model::Defender produced invalid SARIF output"
+                fail=1
+              elif (( finding_count > 0 )); then
+                echo "::error file=$model::One or more Defender model findings require review"
+                fail=1
+              fi
             fi
             echo "::endgroup::"
           done
+          if [[ $scanned -eq 0 ]]; then
+            echo "::error::No supported model artifacts were found under models/."
+            exit 1
+          fi
           exit $fail
 
       - name: Upload SARIF to GitHub code scanning
         if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4
         with:
           sarif_file: sarif/
 

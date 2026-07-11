@@ -1,7 +1,7 @@
 // AI Model Security Lab — Azure ML workspace with Defender for AI Services
 // Deploys AML workspace + dependencies for demonstrating malicious model detection.
 //
-// The Defender plans themselves are configured at subscription scope (see deploy-lab.ps1)
+// The Defender plans themselves are configured at subscription scope (see scripts/deploy-lab.sh)
 // because Microsoft.Security/pricings is a subscription-level resource.
 
 targetScope = 'resourceGroup'

@@ -12,8 +12,6 @@ param workspaceName string
 @description('Azure region for the workspace (used only for resource IDs).')
 param location string = resourceGroup().location
 
-var aiModelScanAlertPrefix = 'Ai.AIModelScan'
-
 // ---------- Analytics rules ----------
 
 resource workspace 'Microsoft.OperationalInsights/workspaces@2022-10-01' existing = {
@@ -75,8 +73,8 @@ resource rule_repeat_uploader 'Microsoft.SecurityInsights/alertRules@2024-03-01'
   name: guid(workspace.id, 'rule-repeat-risky-uploader')
   kind: 'Scheduled'
   properties: {
-    displayName: 'AI Model Security - Repeat risky model uploader'
-    description: 'Identifies identities that registered two or more flagged AI models within a 7-day window. Persistent risky behavior signals either a compromised developer account or an insider abuse pattern.'
+    displayName: 'AI Model Security - Repeat model-scan alerts for one entity'
+    description: 'Identifies CompromisedEntity values associated with two or more Defender AI model-scan alerts in seven days. CompromisedEntity is alert metadata and must be validated before treating it as the model uploader identity.'
     severity: 'High'
     enabled: true
     query: '''
@@ -90,7 +88,7 @@ union isfuzzy=true
   )
 | extend actor = tostring(CompromisedEntity)
 | where isnotempty(actor)
-| summarize AlertCount = dcount(AlertName), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Alerts = make_set(AlertName, 20) by actor
+| summarize AlertCount = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Alerts = make_set(AlertName, 20) by actor
 | where AlertCount >= 2
 | project TimeGenerated = LastSeen, actor, AlertCount, FirstSeen, LastSeen, Alerts
 '''
@@ -126,9 +124,9 @@ resource rule_unscanned_deployment 'Microsoft.SecurityInsights/alertRules@2024-0
   name: guid(workspace.id, 'rule-unscanned-deployment')
   kind: 'Scheduled'
   properties: {
-    displayName: 'AI Model Security - AML model deployed before scan completed'
-    description: 'Defender scans models weekly. Catches model deployments to online endpoints that happen before a scan has produced a verdict, closing the scan-vs-deploy race window.'
-    severity: 'Medium'
+    displayName: 'AI Model Security - AML model or endpoint deployment needs verdict review'
+    description: 'Surfaces successful AML model and endpoint deployment writes for manual correlation with Defender model-scan findings. This activity-only query does not prove that a deployment occurred before or without a scan verdict.'
+    severity: 'Low'
     enabled: true
     query: '''
 let lookback = 24h;
