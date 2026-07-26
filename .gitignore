@@ -24,3 +24,6 @@ payloads/artifacts/
 
 # Azure
 .azure/
+
+# Local lifecycle/provenance manifest (contains subscription resource IDs)
+.defender-ai-model-security-state.json

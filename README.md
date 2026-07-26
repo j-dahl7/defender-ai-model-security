@@ -1,148 +1,176 @@
-# AI Model Security Lab — Defender for Cloud + Azure ML
+# Defender AI Model Security Lab
 
-Companion lab for the blog post **"Pickle Is a Loaded Gun: Blocking Malicious AI Models with Defender for Cloud"**.
+This is a **standalone security lab**. There is currently no published companion blog post, so it is intentionally omitted from the website's Labs catalog until a real companion article exists. Do not describe this repository as a companion lab or link it to an unpublished article.
 
-This lab deploys an Azure Machine Learning workspace, uploads four deliberately crafted model artifacts (one clean, three malicious), enables Microsoft Defender for AI Services' AI model scanner, and wires the resulting alerts into Microsoft Sentinel with analytics rules, a workbook, and a GitHub Actions CI gate.
+The lab deploys an Azure Machine Learning (AML) workspace, safely validates or updates the documented Defender base plans with reversible lifecycle tracking, and deploys three disabled-by-default Microsoft Sentinel activity-audit rules plus a workbook. By default it builds and registers only a clean model. Deliberately unsafe demonstration artifacts require a separate, exact opt-in.
 
-## What you'll demonstrate
+## What is included
 
-| # | Attack | Payload | Expected Defender alert |
-|---|---|---|---|
-| 1 | Baseline — clean model | `clean_iris_rf.pkl` (sklearn RandomForest) | *no alert* |
-| 2 | Pickle `__reduce__` RCE | `malicious_reduce.pkl` | `Ai.AIModelScan_MalwareDetected` (High) |
-| 3 | Exposed secrets in pickled config | `secret_exposed_model.pkl` | `Ai.AIModelScan_SecretDetected` (High) |
-| 4 | Unsafe opcode in TorchScript | `unsafe_torchscript.pt` | `Ai.AIModelScan_MalwareDetected` (High) |
+| Artifact | Default deploy | Purpose | Execution risk |
+|---|---:|---|---|
+| `clean_iris_rf.pkl` | Yes | Negative-control sklearn model | Normal pickle trust rules still apply |
+| `malicious_reduce.pkl` | No | Demonstrates pickle `REDUCE` code execution | **Unsafe if deserialized**; fixed local sentinel only |
+| `secret_exposed_model.pkl` | No | Demonstrates fake credentials serialized with a model | No intentional code execution |
+| `unsafe_torchscript.pt` | Never automatic | Optional PyTorch pickle-opcode sample | **Unsafe if loaded**; fixed local sentinel only |
+
+Microsoft controls supported model formats, scan timing, licensing, and feature availability. Verify the current behavior in your tenant and the linked Microsoft documentation rather than treating the examples here as a service-level guarantee.
 
 ## Repository layout
 
-```
-labs/defender-ai-model-security/
+```text
+.
+├── .github/workflows/model-scan.yml  # Active, SHA-pinned CI workflow
+├── ci/github-actions-model-scan.yml  # Identical copy for reuse
 ├── infra/
-│   ├── main.bicep              # AML workspace + registry + KV + storage + App Insights
-│   ├── sentinel-rules.bicep    # 3 analytics rules + workbook
-│   └── workbook.json           # AI Model Security Dashboard
+│   ├── main.bicep                    # AML workspace and dependencies
+│   ├── sentinel-rules.bicep          # Provenance-marked rules and workbook
+│   └── workbook.json
 ├── payloads/
+│   ├── build_utils.py                # Atomic output and unsafe-build guard
 │   ├── build_clean_model.py
 │   ├── build_malicious_reduce.py
 │   ├── build_secret_exposed.py
-│   ├── build_unsafe_torchscript.py  (requires torch)
-│   └── requirements.txt
-├── ci/
-│   └── github-actions-model-scan.yml  # PR gate — fails build on malicious models
+│   ├── build_unsafe_torchscript.py   # Optional; Torch is not installed by deploy
+│   └── requirements.txt              # Exact Python dependency versions
 ├── scripts/
-│   ├── deploy-lab.sh           # One-shot deploy (providers, RG, Defender plans, Bicep, payloads)
-│   └── cleanup.sh              # Tear down RG + purge soft-deleted KV
-└── README.md
+│   ├── deploy-lab.sh
+│   ├── cleanup.sh
+│   ├── install-defender-cli.sh       # HTTPS + mandatory SHA-256 verification
+│   └── lab_state.py                  # Ownership and rollback manifest helper
+└── tests/
 ```
+
+## Safety and cost boundary
+
+Microsoft's public onboarding documentation exposes the **AI model security component as a portal setting**, while the public `Microsoft.Security/pricings@2024-01-01` schema does not document an API extension for that component. This lab therefore does not send a guessed or reverse-engineered component value. Enable Defender for Cloud → Environment settings → AI services → Settings → **AI model security** first, then attest that the portal step is complete:
+
+```bash
+export CONFIRM_PORTAL_AI_MODEL_SECURITY=ENABLED-IN-DEFENDER-PORTAL
+```
+
+The deploy can still change the documented shared subscription-level `CloudPosture` and `AI` base pricing tiers if they are not already `Standard`. Before the first write it captures the mutable prior properties in `.defender-ai-model-security-state.json`, preserves `subPlan`, `enforce`, and every existing extension, and requires this separate acknowledgement:
+
+```bash
+export CONFIRM_SUBSCRIPTION_SCOPE=ENABLE-DEFENDER-CSPM-AND-AI-PLANS
+```
+
+These plans may incur Azure charges. The script does not silently select the active subscription, register resource providers, ignore plan failures, guess an undocumented component API, or replace unrelated extensions.
+
+The two code-execution payload builders refuse to run unless this separate acknowledgement is present:
+
+```bash
+export CONFIRM_UNSAFE_MODEL_ARTIFACTS=BUILD-PICKLE-RCE-DEMO
+```
+
+Never unpickle or load those artifacts. Their reducers contain a fixed command that can only write a named sentinel under `/tmp`, with no network or destructive operation, but they remain executable untrusted data.
 
 ## Prerequisites
 
-- Azure subscription with **Owner** or **Contributor** + **Security Admin**.
-- Azure CLI 2.60+ with the `ml` extension (`az extension add -n ml`).
-- Python 3.11+.
-- A Microsoft Sentinel–onboarded Log Analytics workspace (the analytics rules expect `SecurityAlert` to flow via the **Microsoft Defender for Cloud** data connector).
-- For the CI gate: GitHub repository with Azure federated credentials (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` OIDC secrets).
+- An Azure subscription where you can deploy resource-group resources and manage Defender pricing.
+- Azure CLI with the `ml` extension already reviewed and installed.
+- Python 3.11+ with `venv` support.
+- A Log Analytics workspace already onboarded to Microsoft Sentinel.
+- These resource providers already registered: `Microsoft.Insights`, `Microsoft.KeyVault`, `Microsoft.MachineLearningServices`, `Microsoft.OperationalInsights`, `Microsoft.Security`, `Microsoft.SecurityInsights`, and `Microsoft.Storage`.
+- Defender CSPM, Defender for AI Services, and the portal-only **AI model security** component enabled for the target subscription.
+- Azure Activity data available in the Sentinel workspace for the AML audit rules and workbook. Connector configuration is tenant-specific and is not changed by this lab.
 
 ## Deploy
 
+Select the subscription yourself and pass the same ID explicitly:
+
 ```bash
-# 1. Sign in
 az login
-az account set --subscription <your-subscription-id>
+az account set --subscription '<subscription-id>'
 
-# 2. Point the script at your Sentinel workspace
-export SENTINEL_WS_ID="/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.OperationalInsights/workspaces/<law>"
+export SUBSCRIPTION_ID='<subscription-id>'
+export SENTINEL_WS_ID='/subscriptions/<subscription-id>/resourceGroups/<sentinel-rg>/providers/Microsoft.OperationalInsights/workspaces/<workspace>'
+export CONFIRM_PORTAL_AI_MODEL_SECURITY=ENABLED-IN-DEFENDER-PORTAL
+# Only required if the script reports that the documented base plans must change:
+export CONFIRM_SUBSCRIPTION_SCOPE=ENABLE-DEFENDER-CSPM-AND-AI-PLANS
 
-# 3. Deploy
 ./scripts/deploy-lab.sh
-
-# 4. Deploy Sentinel rules against your Sentinel workspace
-az deployment group create \
-  --resource-group <sentinel-rg> \
-  --template-file infra/sentinel-rules.bicep \
-  --parameters workspaceName=<sentinel-law-name>
 ```
 
-## What the deploy does, step by step
+The portal-component attestation is always required because there is no documented API readback in this repository. If both documented Defender base plans already match the required state, the subscription-scope confirmation is not needed and no pricing write occurs. A rerun must use the same subscription, Sentinel workspace, resource-group name, and lifecycle manifest. Target drift and pre-existing unowned resources fail closed.
 
-1. Registers `Microsoft.MachineLearningServices`, `Microsoft.Security`, `Microsoft.OperationalInsights`, and `Microsoft.Insights` providers.
-2. Creates `ai-model-sec-lab-rg` in eastus2.
-3. Enables Defender CSPM at the subscription scope (tier `Standard`).
-4. Enables Defender for AI Services (tier `Standard`) with the `AIModelScanner` extension ON. **Note:** The portal label reads "AI model security" but the ARM extension name is `AIModelScanner`.
-5. Deploys an AML workspace, storage account, Key Vault, App Insights, and an AML registry via Bicep.
-6. Builds the clean + malicious model artifacts in a local venv.
-7. Registers each artifact as a custom model in the AML workspace.
+The script performs these operations:
 
-## Trigger an immediate scan
+1. Validates the explicit subscription, portal-component attestation, Sentinel workspace, provider registrations, and AML CLI extension.
+2. Captures the prior Defender pricing state before any mutation.
+3. Preflights deterministic Sentinel resource IDs and refuses provenance collisions.
+4. Changes only documented base-plan properties when required and records ownership before each write.
+5. Creates a provenance-tagged lab resource group and deploys the AML infrastructure.
+6. Deploys or updates only lab-owned, disabled-by-default Sentinel AzureActivity audit resources.
+7. Builds and registers the clean model.
 
-Defender for AI Services scans registered models **once a week** by default. To get alerts faster:
+### Opt in to the demonstration findings
 
-**Option A — Portal:**
-AML workspace → Models → select a model → *Security findings* → *Scan now*.
+To additionally build and register the pickle code-execution and fake-secret samples:
 
-**Option B — Defender for Cloud CLI** (great for CI/CD):
 ```bash
-# Install
-curl -sL https://aka.ms/defender-cli/install.sh | bash
-
-# Scan a local model
-defender scan model ./payloads/artifacts/malicious_reduce.pkl \
-  --modelscanner-Output malicious_reduce.sarif
+export BUILD_UNSAFE_PAYLOADS=true
+export CONFIRM_UNSAFE_MODEL_ARTIFACTS=BUILD-PICKLE-RCE-DEMO
+./scripts/deploy-lab.sh
 ```
 
-The SARIF file is consumable by GitHub code scanning, Azure DevOps, or any SARIF-aware quality gate.
+The optional PyTorch checkpoint is never part of the deploy. After independently reviewing and installing a pinned CPU-only Torch build in an isolated environment, run its builder with the same unsafe-artifact confirmation. Do not load the output.
 
-## Expected alerts
+## Sentinel activity-audit content and its limits
 
-Within ~10 minutes of a scan completing, you should see these in Defender for Cloud → Security alerts (and, via the Defender connector, in the `SecurityAlert` table in Sentinel):
+The official AI model-security documentation surfaces scan results as Defender security findings/recommendations; it does not document an `Ai.AIModelScan*` security-alert family. Accordingly, this repository does **not** pretend those findings exist in Sentinel's `SecurityAlert` table.
 
-- `Ai.AIModelScan_MalwareDetected` — High severity, MITRE T1195 (Supply Chain Compromise)
-- `Ai.AIModelScan_SecretDetected` — High severity
-- `Ai.AIModelScan_UnsafeOperatorDetected` — High severity (if surfaced separately)
+The deployment creates these exact, provenance-marked Azure Activity audit resources when their deterministic IDs are unoccupied. Rules are disabled by default to avoid turning expected lab actions into incidents:
 
-## Sentinel analytics rules
+| Rule | Signal actually proven |
+|---|---|
+| AML model registration or update observed | A successful AML model write appears in `AzureActivity` |
+| Repeated AML model or deployment writes by same caller | Two or more relevant write events share the same provider-supplied `Caller` value in seven days |
+| AML endpoint deployment write requires scan verification | A successful AML online or batch endpoint-deployment write appears in `AzureActivity` |
 
-Three scheduled rules deploy alongside the workbook:
+These signals do **not** contain model contents or scan verdicts. A repeated `Caller` value is an audit lead, not proof of compromise. The deployment-review rule does not claim a scan was missing or incomplete. Review model findings separately in Defender for Cloud or via a trusted Defender CLI SARIF result. The workbook repeats these boundaries.
 
-| Rule | Frequency | Signal |
-|------|-----------|--------|
-| Malicious AI model uploaded | 5 min | Any `Ai.AIModelScan*` alert |
-| Repeat risky model uploader | 1 hour over 7 days | Same identity with 2+ flagged models |
-| Model deployed before scan completed | 1 hour over 24h | AML endpoint write without a prior scan verdict |
+## Defender CLI and GitHub Actions
 
-Each uses the `union isfuzzy=true` fallback pattern so the rules validate even before the first real alert arrives.
+The active workflow is `.github/workflows/model-scan.yml`; `ci/github-actions-model-scan.yml` is an identical reusable copy, not a nonexistent symlink. It scans model files under `models/` only. Intentionally unsafe lab payloads are never generated or included in that CI search path.
 
-## GitHub Actions CI gate
+Configure these GitHub settings:
 
-`.github/workflows/model-scan.yml` (symlinked from `ci/github-actions-model-scan.yml`) runs on every PR that touches `models/` or `payloads/`. It:
+- OIDC secrets: `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, and `AZURE_SUBSCRIPTION_ID`.
+- Repository variable `DEFENDER_CLI_SHA256`: the reviewed 64-character SHA-256 for the exact Linux Defender CLI binary.
+- Optional repository variable `DEFENDER_CLI_URL`: an alternate reviewed HTTPS URL. If omitted, the official short URL in the installer is used, but the checksum remains mandatory.
 
-1. Authenticates to Azure via OIDC.
-2. Installs the Defender for Cloud CLI.
-3. Runs `defender scan model` against every artifact, emitting SARIF.
-4. Uploads SARIF to GitHub's Security tab.
-5. Fails the build if any artifact comes back unsafe.
-
-## Cleanup
+All workflow actions are pinned to full commit SHAs. The local installer downloads over HTTPS, rejects a checksum mismatch, and never pipes remote content into a shell:
 
 ```bash
+export DEFENDER_CLI_SHA256='<reviewed-64-character-sha256>'
+export DEFENDER_CLI_INSTALL_DIR="$PWD/.local/bin"
+bash ./scripts/install-defender-cli.sh
+```
+
+## Cleanup and rollback
+
+Use the same exact target values as deployment:
+
+```bash
+export SUBSCRIPTION_ID='<subscription-id>'
+export SENTINEL_WS_ID='/subscriptions/<subscription-id>/resourceGroups/<sentinel-rg>/providers/Microsoft.OperationalInsights/workspaces/<workspace>'
 ./scripts/cleanup.sh
 ```
 
-This deletes the resource group (async) and purges soft-deleted Key Vaults so subsequent redeploys with the same name succeed. Subscription-level Defender plans stay on — disable manually if you don't want them for real workloads.
+Cleanup validates the manifest, restores only Defender plan state changed by this run, deletes only exact Sentinel resources recorded as lab-owned, and deletes the lab resource group only when its ID and provenance tag match. It never enumerates or purges Key Vaults by prefix.
 
-## Safety notes
+Azure retains the exact soft-deleted Key Vault for recovery by default. Permanent purge is optional and irreversible; the confirmation includes the manifest-recorded name:
 
-- The malicious payloads drop a harmless sentinel file to `/tmp` on unpickle. They do **not** reach out to the network or execute anything destructive. Still, only run them in a disposable sandbox.
-- The "exposed secret" payload uses format-valid but entirely **fake** credentials (the canonical `AKIAIOSFODNN7EXAMPLE` / `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` used in AWS docs). Do not substitute real values.
+```bash
+export CONFIRM_EXACT_KEY_VAULT_PURGE='PURGE-<exact-key-vault-name-from-cleanup-output>'
+./scripts/cleanup.sh
+```
 
-## Related posts
-
-- [AKS Runtime Security with Defender for Containers](https://ninelivesinfosec.com/blog/aks-runtime-security-defender/) — the same code-to-runtime story, applied to containers.
-- [Secure Your Container Supply Chain](https://ninelivesinfosec.com/blog/container-sbom-signing-attestation/) — SBOM + signing + attestation.
+The lifecycle manifest is intentionally retained as an audit record after cleanup. Archive or deliberately remove it only when starting a genuinely new lifecycle.
 
 ## References
 
-- [AI model security (Defender for Cloud docs)](https://learn.microsoft.com/azure/defender-for-cloud/ai-model-security)
+- [AI model security in Defender for Cloud](https://learn.microsoft.com/azure/defender-for-cloud/ai-model-security)
 - [Enable threat protection for AI services](https://learn.microsoft.com/azure/defender-for-cloud/ai-onboarding)
-- [Defender for Cloud CLI — AI Model Scan](https://learn.microsoft.com/azure/defender-for-cloud/defender-cli-syntax#ai-model-scan)
-- [Alerts for AI services](https://learn.microsoft.com/azure/defender-for-cloud/alerts-ai-workloads)
+- [Defender for Cloud CLI syntax](https://learn.microsoft.com/azure/defender-for-cloud/defender-cli-syntax)
+- [`Microsoft.Security/pricings@2024-01-01` schema](https://learn.microsoft.com/azure/templates/microsoft.security/2024-01-01/pricings)

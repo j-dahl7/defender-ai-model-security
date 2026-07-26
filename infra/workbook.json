@@ -4,7 +4,7 @@
     {
       "type": 1,
       "content": {
-        "json": "# AI Model Security Dashboard\n\nReal-time view of malicious, risky, and unscanned AI models across Azure Machine Learning workspaces.\n\n**Scope:** Defender for AI Services `AIModelScanner` extension + AML activity logs.\n\n---"
+        "json": "# AI Model Security - AML Activity Audit Dashboard\n\nThis workbook shows Azure Machine Learning model and endpoint-deployment control-plane writes from `AzureActivity`. It contains **no Defender model-scan verdicts** and must not be used to infer that a model is clean, malicious, scanned, or unscanned. Verify findings in Defender for Cloud or a reviewed CLI SARIF result.\n\n---"
       },
       "name": "header"
     },
@@ -39,7 +39,7 @@
     {
       "type": 1,
       "content": {
-        "json": "## Flagged models at a glance"
+        "json": "## Successful AML writes at a glance"
       },
       "name": "kpi-header"
     },
@@ -47,14 +47,14 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "SecurityAlert\n| where TimeGenerated {TimeRange}\n| where ProductName =~ \"Microsoft Defender for Cloud\"\n| where AlertName startswith \"Ai.AIModelScan\"\n| summarize Total = count(), High = countif(AlertSeverity == \"High\"), Medium = countif(AlertSeverity == \"Medium\"), UniqueIdentities = dcount(CompromisedEntity)",
+        "query": "AzureActivity\n| where TimeGenerated {TimeRange}\n| where ResourceProviderValue =~ \"Microsoft.MachineLearningServices\"\n| where ActivityStatusValue =~ \"Success\"\n| where OperationNameValue endswith \"/MODELS/WRITE\" or OperationNameValue endswith \"/ONLINEENDPOINTS/DEPLOYMENTS/WRITE\" or OperationNameValue endswith \"/BATCHENDPOINTS/DEPLOYMENTS/WRITE\"\n| summarize TotalWrites = count(), ModelWrites = countif(OperationNameValue endswith \"/MODELS/WRITE\"), EndpointDeploymentWrites = countif(OperationNameValue endswith \"/ONLINEENDPOINTS/DEPLOYMENTS/WRITE\" or OperationNameValue endswith \"/BATCHENDPOINTS/DEPLOYMENTS/WRITE\"), UniqueCallerValues = dcount(Caller)",
         "size": 4,
         "queryType": 0,
         "resourceType": "microsoft.operationalinsights/workspaces",
         "visualization": "tiles",
         "tileSettings": {
-          "titleContent": {"columnMatch": "Total", "formatter": 12, "formatOptions": {"palette": "auto"}},
-          "leftContent": {"columnMatch": "Total", "formatter": 12, "formatOptions": {"palette": "auto"}},
+          "titleContent": {"columnMatch": "TotalWrites", "formatter": 12, "formatOptions": {"palette": "auto"}},
+          "leftContent": {"columnMatch": "TotalWrites", "formatter": 12, "formatOptions": {"palette": "auto"}},
           "showBorder": true
         }
       },
@@ -63,7 +63,7 @@
     {
       "type": 1,
       "content": {
-        "json": "## Alert timeline"
+        "json": "## AML write timeline"
       },
       "name": "timeline-header"
     },
@@ -71,7 +71,7 @@
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "SecurityAlert\n| where TimeGenerated {TimeRange}\n| where ProductName =~ \"Microsoft Defender for Cloud\"\n| where AlertName startswith \"Ai.AIModelScan\"\n| summarize Count = count() by bin(TimeGenerated, 1h), AlertSeverity\n| render timechart",
+        "query": "AzureActivity\n| where TimeGenerated {TimeRange}\n| where ResourceProviderValue =~ \"Microsoft.MachineLearningServices\"\n| where ActivityStatusValue =~ \"Success\"\n| where OperationNameValue endswith \"/MODELS/WRITE\" or OperationNameValue endswith \"/ONLINEENDPOINTS/DEPLOYMENTS/WRITE\" or OperationNameValue endswith \"/BATCHENDPOINTS/DEPLOYMENTS/WRITE\"\n| extend ActivityKind = case(OperationNameValue endswith \"/MODELS/WRITE\", \"Model write\", OperationNameValue endswith \"/ONLINEENDPOINTS/DEPLOYMENTS/WRITE\", \"Online deployment write\", \"Batch deployment write\")\n| summarize WriteEvents = count() by bin(TimeGenerated, 1h), ActivityKind\n| render timechart",
         "size": 0,
         "timeContext": {"durationMs": 604800000},
         "queryType": 0,
@@ -82,48 +82,48 @@
     {
       "type": 1,
       "content": {
-        "json": "## Top risky identities\n\nAccounts or service principals that registered flagged models. Treat 2+ hits in 7 days as a high-severity incident."
+        "json": "## Writes by provider-supplied caller\n\n`Caller` is Azure Activity context. Repeated writes are an audit lead, not proof of compromise or ownership of model content."
       },
-      "name": "identities-header"
+      "name": "callers-header"
     },
     {
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "SecurityAlert\n| where TimeGenerated {TimeRange}\n| where ProductName =~ \"Microsoft Defender for Cloud\"\n| where AlertName startswith \"Ai.AIModelScan\"\n| extend actor = coalesce(CompromisedEntity, tostring(parse_json(Entities)[0].Name))\n| summarize Alerts = count(), DistinctAlertTypes = dcount(AlertName), Samples = make_set(AlertName, 5) by actor\n| sort by Alerts desc\n| take 20",
+        "query": "AzureActivity\n| where TimeGenerated {TimeRange}\n| where ResourceProviderValue =~ \"Microsoft.MachineLearningServices\"\n| where ActivityStatusValue =~ \"Success\"\n| where OperationNameValue endswith \"/MODELS/WRITE\" or OperationNameValue endswith \"/ONLINEENDPOINTS/DEPLOYMENTS/WRITE\" or OperationNameValue endswith \"/BATCHENDPOINTS/DEPLOYMENTS/WRITE\"\n| extend CallerIdentity = iff(isempty(Caller), \"<not supplied>\", Caller)\n| summarize WriteEvents = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Operations = make_set(OperationNameValue, 10), Resources = dcount(ResourceId) by CallerIdentity\n| sort by WriteEvents desc\n| take 20",
         "size": 0,
         "queryType": 0,
         "resourceType": "microsoft.operationalinsights/workspaces",
         "visualization": "table",
         "gridSettings": {
           "formatters": [
-            {"columnMatch": "Alerts", "formatter": 3, "formatOptions": {"palette": "redBright"}}
+            {"columnMatch": "WriteEvents", "formatter": 3, "formatOptions": {"palette": "blue"}}
           ]
         }
       },
-      "name": "identities-table"
+      "name": "callers-table"
     },
     {
       "type": 1,
       "content": {
-        "json": "## AML model registrations (last 24h)\n\nCross-reference against flagged alerts above. New registrations without a matching scan verdict are candidates for manual review."
+        "json": "## Detailed AML write audit\n\nFor each relevant model, verify scan status and findings separately in Defender for Cloud or from a trusted SARIF-producing scan."
       },
-      "name": "registrations-header"
+      "name": "details-header"
     },
     {
       "type": 3,
       "content": {
         "version": "KqlItem/1.0",
-        "query": "AzureActivity\n| where TimeGenerated > ago(24h)\n| where ResourceProvider =~ \"Microsoft.MachineLearningServices\"\n| where OperationNameValue has \"MODELS/WRITE\"\n| where ActivityStatusValue =~ \"Success\"\n| project TimeGenerated, Caller, ResourceId, OperationNameValue\n| sort by TimeGenerated desc",
+        "query": "AzureActivity\n| where TimeGenerated {TimeRange}\n| where ResourceProviderValue =~ \"Microsoft.MachineLearningServices\"\n| where ActivityStatusValue =~ \"Success\"\n| where OperationNameValue endswith \"/MODELS/WRITE\" or OperationNameValue endswith \"/ONLINEENDPOINTS/DEPLOYMENTS/WRITE\" or OperationNameValue endswith \"/BATCHENDPOINTS/DEPLOYMENTS/WRITE\"\n| project TimeGenerated, Caller, ResourceId, OperationNameValue, CorrelationId\n| sort by TimeGenerated desc",
         "size": 0,
         "queryType": 0,
         "resourceType": "microsoft.operationalinsights/workspaces",
         "visualization": "table"
       },
-      "name": "registrations-table"
+      "name": "details-table"
     }
   ],
   "styleSettings": {"paddingStyle": "narrow"},
-  "fromTemplateId": "nine-lives/ai-model-security/v1",
+  "fromTemplateId": "defender-ai-model-security/aml-activity-audit/v2",
   "$schema": "https://github.com/Microsoft/Application-Insights-Workbooks/blob/master/schema/workbook.json"
 }
