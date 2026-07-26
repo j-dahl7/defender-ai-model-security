@@ -1,68 +1,123 @@
 name: AI Model Security Gate
 
-# Fail the build if any model artifact contains malware, unsafe operators,
-# or exposed secrets. Runs on every PR that touches the models/ directory.
+# This workflow intentionally scans production model inputs under models/.
+# Deliberately unsafe lab payloads are never generated or scanned in CI.
 
 on:
   pull_request:
     paths:
       - 'models/**'
-      - 'payloads/**'
+      - 'scripts/install-defender-cli.sh'
+      - '.github/workflows/model-scan.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
-  id-token: write          # OIDC to Azure / Defender
-  pull-requests: write     # Post SARIF results as PR comments
-  security-events: write   # Upload SARIF to GitHub Advanced Security
+  id-token: write
+  security-events: write
 
 jobs:
   scan-models:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
-      - name: Authenticate to Azure (OIDC)
-        uses: azure/login@v2
+      - name: Authenticate to Azure with OIDC
+        uses: Azure/login@eec3c95657c1536435858eda1f3ff5437fee8474 # v2.3.0
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Install Defender for Cloud CLI
+      - name: Install checksum-verified Defender CLI
+        env:
+          DEFENDER_CLI_SHA256: ${{ vars.DEFENDER_CLI_SHA256 }}
+          DEFENDER_CLI_URL: ${{ vars.DEFENDER_CLI_URL }}
+          DEFENDER_CLI_INSTALL_DIR: ${{ runner.temp }}/defender-bin
         run: |
-          mkdir -p "$HOME/.local/bin"
-          curl -sL -o "$HOME/.local/bin/defender" https://aka.ms/defender-cli_linux-x64
-          chmod +x "$HOME/.local/bin/defender"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          bash ./scripts/install-defender-cli.sh
+          echo "$DEFENDER_CLI_INSTALL_DIR" >> "$GITHUB_PATH"
 
-      - name: Scan all models
+      - name: Scan model artifacts
         id: scan
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p sarif
-          fail=0
-          shopt -s nullglob
-          for model in models/*.pkl models/*.onnx models/*.pt models/*.h5 models/*.safetensors payloads/artifacts/*.pkl; do
-            [[ -e "$model" ]] || continue
-            name=$(basename "$model")
-            echo "::group::Scanning $name"
-            if ! defender scan model "$model" --modelscanner-Output "sarif/${name}.sarif"; then
-              echo "::error file=$model::Malicious or risky artifact detected"
-              fail=1
+          mapfile -d '' model_files < <(
+            find models -type f \( \
+              -iname '*.pkl' -o \
+              -iname '*.onnx' -o \
+              -iname '*.pt' -o \
+              -iname '*.h5' -o \
+              -iname '*.safetensors' \
+            \) -print0 2>/dev/null | sort -z
+          )
+
+          if [[ "${#model_files[@]}" -eq 0 ]]; then
+            echo "No model artifacts found under models/."
+            echo "sarif_count=0" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          failures=0
+          sarif_count=0
+          for model in "${model_files[@]}"; do
+            digest="$(sha256sum "$model" | cut -d ' ' -f 1)"
+            output="sarif/$(basename "$model").${digest:0:16}.sarif"
+            echo "::group::Scanning $model"
+            if defender scan model "$model" --modelscanner-Output "$output"; then
+              :
+            else
+              echo "::error file=$model::Defender CLI failed or reported an unsafe artifact"
+              failures=1
+            fi
+
+            if [[ -s "$output" ]]; then
+              sarif_count=$((sarif_count + 1))
+              if ! python3 - "$output" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          try:
+              document = json.loads(path.read_text(encoding="utf-8"))
+          except (OSError, json.JSONDecodeError) as exc:
+              raise SystemExit(f"invalid SARIF output {path}: {exc}")
+          if document.get("version") != "2.1.0":
+              raise SystemExit(f"invalid SARIF output {path}: unsupported version")
+          runs = document.get("runs")
+          if not isinstance(runs, list):
+              raise SystemExit(f"invalid SARIF output {path}: missing runs array")
+          result_count = 0
+          for run in runs:
+              if not isinstance(run, dict):
+                  raise SystemExit(f"invalid SARIF output {path}: run is not an object")
+              results = run.get("results") or []
+              if not isinstance(results, list):
+                  raise SystemExit(f"invalid SARIF output {path}: results is not an array")
+              result_count += len(results)
+          if result_count:
+              raise SystemExit(f"{path}: {result_count} finding(s) block this gate")
+          PY
+              then
+                echo "::error file=$model::SARIF contains findings or is invalid"
+                failures=1
+              fi
+            else
+              echo "::error file=$model::Defender CLI did not produce SARIF output"
+              failures=1
             fi
             echo "::endgroup::"
           done
-          exit $fail
+
+          echo "sarif_count=$sarif_count" >> "$GITHUB_OUTPUT"
+          exit "$failures"
 
       - name: Upload SARIF to GitHub code scanning
-        if: always()
-        uses: github/codeql-action/upload-sarif@v3
+        if: ${{ always() && steps.scan.outputs.sarif_count != '0' }}
+        uses: github/codeql-action/upload-sarif@0b1f0509b2ddb4dc7bd94367abfe7ad1d8a1b810 # v3.30.5
         with:
           sarif_file: sarif/
-
-      - name: Block merge on detection
-        if: failure()
-        run: |
-          echo "One or more models failed the Defender model scan."
-          echo "Review SARIF output under the Security tab before merging."
-          exit 1

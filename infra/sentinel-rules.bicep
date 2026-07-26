@@ -1,42 +1,67 @@
-// Sentinel analytics rules + workbook for AI Model Security lab.
-// Deploy against the Sentinel-enabled workspace (not the AML workspace).
-//
-// Fuzzy-union pattern: each rule tolerates a zero-row SecurityAlert table so
-// rule validation passes before the first real Defender alert arrives.
+// Sentinel AML activity-audit rules and workbook for the AI Model Security lab.
+// Defender AI model scan results are recommendations/findings, not a documented
+// SecurityAlert family. These rules intentionally make no scan-verdict claim.
 
 targetScope = 'resourceGroup'
 
-@description('Name of the Log Analytics / Sentinel workspace.')
+@description('Name of the Log Analytics workspace onboarded to Sentinel.')
 param workspaceName string
 
-@description('Azure region for the workspace (used only for resource IDs).')
+@description('Azure region of the Sentinel workspace.')
 param location string = resourceGroup().location
 
-var aiModelScanAlertPrefix = 'Ai.AIModelScan'
+@description('Immutable provenance marker recorded on every shared resource.')
+param ownerMarker string
 
-// ---------- Analytics rules ----------
+@description('Deterministic resource name for the AML model-write audit rule.')
+param modelWriteRuleName string
+
+@description('Deterministic resource name for the repeated AML writes rule.')
+param repeatedWritesRuleName string
+
+@description('Deterministic resource name for the deployment-review rule.')
+param deploymentReviewRuleName string
+
+@description('Deterministic resource name for the workbook.')
+param workbookName string
+
+@description('Deploy or update the lab-owned AML model-write audit rule.')
+param deployModelWriteRule bool = true
+
+@description('Deploy or update the lab-owned repeated-writes rule.')
+param deployRepeatedWritesRule bool = true
+
+@description('Deploy or update the lab-owned deployment-review rule.')
+param deployDeploymentReviewRule bool = true
+
+@description('Deploy or update the lab-owned workbook.')
+param deployWorkbook bool = true
+
+@description('Enable the audit rules. Off by default to avoid creating incidents for expected lab activity.')
+param enableAuditRules bool = false
 
 resource workspace 'Microsoft.OperationalInsights/workspaces@2022-10-01' existing = {
   name: workspaceName
 }
 
-resource rule_malicious_model 'Microsoft.SecurityInsights/alertRules@2024-03-01' = {
+resource modelWriteRule 'Microsoft.SecurityInsights/alertRules@2024-03-01' = if (deployModelWriteRule) {
   scope: workspace
-  name: guid(workspace.id, 'rule-malicious-model-upload')
+  name: modelWriteRuleName
   kind: 'Scheduled'
   properties: {
-    displayName: 'AI Model Security - Malicious AI model uploaded'
-    description: 'Fires when Defender for AI Services flags an AI model in Azure Machine Learning as containing embedded malware, unsafe operators, or exposed secrets. Pickle (.pkl), TorchScript (.pt), and ONNX models are all in scope.'
-    severity: 'High'
-    enabled: true
+    displayName: 'AI Model Security - AML model registration or update observed'
+    description: 'Audits successful Azure Machine Learning model write operations from AzureActivity. It does not contain or infer a Defender model-scan verdict. Disabled by default. Owner: ${ownerMarker}.'
+    severity: 'Low'
+    enabled: enableAuditRules
     query: '''
 union isfuzzy=true
-  (datatable(TimeGenerated:datetime, AlertName:string, AlertSeverity:string, ProductName:string, Entities:string, AlertLink:string, CompromisedEntity:string)[]),
-  (SecurityAlert
-    | where ProductName =~ "Microsoft Defender for Cloud"
-    | where AlertName startswith "Ai.AIModelScan"
+  (datatable(TimeGenerated:datetime, OperationNameValue:string, ResourceProviderValue:string, ResourceId:string, Caller:string, ActivityStatusValue:string, CorrelationId:string)[]),
+  (AzureActivity
+    | where ResourceProviderValue =~ "Microsoft.MachineLearningServices"
+    | where OperationNameValue endswith "/MODELS/WRITE"
+    | where ActivityStatusValue =~ "Success"
   )
-| project TimeGenerated, AlertName, AlertSeverity, CompromisedEntity, Entities, AlertLink
+| project TimeGenerated, Caller, ResourceId, OperationNameValue, ActivityStatusValue, CorrelationId
 '''
     queryFrequency: 'PT5M'
     queryPeriod: 'PT1H'
@@ -44,55 +69,47 @@ union isfuzzy=true
     triggerThreshold: 0
     suppressionEnabled: false
     suppressionDuration: 'PT5H'
-    tactics: [
-      'InitialAccess'
-      'Execution'
-      'Persistence'
-    ]
-    techniques: [
-      'T1195'  // Supply Chain Compromise
-      'T1059'  // Command and Scripting Interpreter
-    ]
     incidentConfiguration: {
       createIncident: true
       groupingConfiguration: {
-        enabled: true
+        enabled: false
         reopenClosedIncident: false
         lookbackDuration: 'PT5H'
-        matchingMethod: 'Selected'
+        matchingMethod: 'AllEntities'
         groupByEntities: []
-        groupByAlertDetails: [
-          'DisplayName'
-        ]
+        groupByAlertDetails: []
         groupByCustomDetails: []
       }
     }
   }
 }
 
-resource rule_repeat_uploader 'Microsoft.SecurityInsights/alertRules@2024-03-01' = {
+resource repeatedWritesRule 'Microsoft.SecurityInsights/alertRules@2024-03-01' = if (deployRepeatedWritesRule) {
   scope: workspace
-  name: guid(workspace.id, 'rule-repeat-risky-uploader')
+  name: repeatedWritesRuleName
   kind: 'Scheduled'
   properties: {
-    displayName: 'AI Model Security - Repeat risky model uploader'
-    description: 'Identifies identities that registered two or more flagged AI models within a 7-day window. Persistent risky behavior signals either a compromised developer account or an insider abuse pattern.'
-    severity: 'High'
-    enabled: true
+    displayName: 'AI Model Security - Repeated AML model or deployment writes by same caller'
+    description: 'Audits a provider-supplied Caller value associated with two or more successful AML model or endpoint-deployment writes in seven days. It does not identify malicious behavior or a scan result. Disabled by default. Owner: ${ownerMarker}.'
+    severity: 'Medium'
+    enabled: enableAuditRules
     query: '''
 let lookback = 7d;
 union isfuzzy=true
-  (datatable(TimeGenerated:datetime, AlertName:string, AlertSeverity:string, ProductName:string, Entities:string, CompromisedEntity:string)[]),
-  (SecurityAlert
+  (datatable(TimeGenerated:datetime, OperationNameValue:string, ResourceProviderValue:string, ResourceId:string, Caller:string, ActivityStatusValue:string)[]),
+  (AzureActivity
     | where TimeGenerated > ago(lookback)
-    | where ProductName =~ "Microsoft Defender for Cloud"
-    | where AlertName startswith "Ai.AIModelScan"
+    | where ResourceProviderValue =~ "Microsoft.MachineLearningServices"
+    | where OperationNameValue endswith "/MODELS/WRITE"
+        or OperationNameValue endswith "/ONLINEENDPOINTS/DEPLOYMENTS/WRITE"
+        or OperationNameValue endswith "/BATCHENDPOINTS/DEPLOYMENTS/WRITE"
+    | where ActivityStatusValue =~ "Success"
   )
-| extend actor = tostring(CompromisedEntity)
-| where isnotempty(actor)
-| summarize AlertCount = dcount(AlertName), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Alerts = make_set(AlertName, 20) by actor
-| where AlertCount >= 2
-| project TimeGenerated = LastSeen, actor, AlertCount, FirstSeen, LastSeen, Alerts
+| extend CallerIdentity = tostring(Caller)
+| where isnotempty(CallerIdentity)
+| summarize WriteEvents = count(), FirstSeen = min(TimeGenerated), LastSeen = max(TimeGenerated), Operations = make_set(OperationNameValue, 10), Resources = make_set(ResourceId, 20) by CallerIdentity
+| where WriteEvents >= 2
+| project TimeGenerated = LastSeen, CallerIdentity, WriteEvents, FirstSeen, LastSeen, Operations, Resources
 '''
     queryFrequency: 'PT1H'
     queryPeriod: 'P7D'
@@ -100,12 +117,6 @@ union isfuzzy=true
     triggerThreshold: 0
     suppressionEnabled: false
     suppressionDuration: 'PT5H'
-    tactics: [
-      'Persistence'
-    ]
-    techniques: [
-      'T1078'  // Valid Accounts
-    ]
     incidentConfiguration: {
       createIncident: true
       groupingConfiguration: {
@@ -121,28 +132,28 @@ union isfuzzy=true
   }
 }
 
-resource rule_unscanned_deployment 'Microsoft.SecurityInsights/alertRules@2024-03-01' = {
+resource deploymentReviewRule 'Microsoft.SecurityInsights/alertRules@2024-03-01' = if (deployDeploymentReviewRule) {
   scope: workspace
-  name: guid(workspace.id, 'rule-unscanned-deployment')
+  name: deploymentReviewRuleName
   kind: 'Scheduled'
   properties: {
-    displayName: 'AI Model Security - AML model deployed before scan completed'
-    description: 'Defender scans models weekly. Catches model deployments to online endpoints that happen before a scan has produced a verdict, closing the scan-vs-deploy race window.'
+    displayName: 'AI Model Security - AML endpoint deployment write requires scan verification'
+    description: 'Audits successful AML online or batch endpoint-deployment writes for manual scan-status verification. AzureActivity does not contain model-scan verdicts, so this rule does not claim a scan was absent or incomplete. Disabled by default. Owner: ${ownerMarker}.'
     severity: 'Medium'
-    enabled: true
+    enabled: enableAuditRules
     query: '''
 let lookback = 24h;
 union isfuzzy=true
-  (datatable(TimeGenerated:datetime, OperationName:string, ResourceId:string, Caller:string, ResultType:string)[]),
+  (datatable(TimeGenerated:datetime, OperationNameValue:string, ResourceProviderValue:string, ResourceId:string, Caller:string, ActivityStatusValue:string)[]),
   (AzureActivity
     | where TimeGenerated > ago(lookback)
-    | where ResourceProvider =~ "Microsoft.MachineLearningServices"
-    | where OperationNameValue has_any ("MODELS/WRITE", "ONLINEENDPOINTS/DEPLOYMENTS/WRITE", "BATCHENDPOINTS/DEPLOYMENTS/WRITE")
+    | where ResourceProviderValue =~ "Microsoft.MachineLearningServices"
+    | where OperationNameValue endswith "/ONLINEENDPOINTS/DEPLOYMENTS/WRITE"
+        or OperationNameValue endswith "/BATCHENDPOINTS/DEPLOYMENTS/WRITE"
     | where ActivityStatusValue =~ "Success"
   )
-| summarize Deployments = make_set(OperationName, 10), Caller = any(Caller), LastActivity = max(TimeGenerated) by ResourceId
-| extend TimeGenerated = LastActivity
-| project TimeGenerated, ResourceId, Caller, Deployments
+| summarize Operations = make_set(OperationNameValue, 10), Caller = any(Caller), LastActivity = max(TimeGenerated) by ResourceId
+| project TimeGenerated = LastActivity, ResourceId, Caller, Operations
 '''
     queryFrequency: 'PT1H'
     queryPeriod: 'P1D'
@@ -150,13 +161,6 @@ union isfuzzy=true
     triggerThreshold: 0
     suppressionEnabled: false
     suppressionDuration: 'PT5H'
-    tactics: [
-      'InitialAccess'
-      'DefenseEvasion'
-    ]
-    techniques: [
-      'T1195'
-    ]
     incidentConfiguration: {
       createIncident: true
       groupingConfiguration: {
@@ -172,16 +176,19 @@ union isfuzzy=true
   }
 }
 
-// ---------- Workbook ----------
-
 var workbookContent = loadTextContent('./workbook.json')
 
-resource workbook 'Microsoft.Insights/workbooks@2022-04-01' = {
-  name: guid(workspace.id, 'wb-ai-model-security')
+resource workbook 'Microsoft.Insights/workbooks@2022-04-01' = if (deployWorkbook) {
+  name: workbookName
   location: location
   kind: 'shared'
+  tags: {
+    lab: 'defender-ai-model-security'
+    provenance: ownerMarker
+  }
   properties: {
-    displayName: 'AI Model Security Dashboard'
+    displayName: 'AI Model Security - AML Activity Audit Dashboard'
+    description: 'AzureActivity audit context for AML model and endpoint-deployment writes; contains no Defender model-scan verdicts.'
     serializedData: workbookContent
     sourceId: workspace.id
     category: 'sentinel'
@@ -190,8 +197,8 @@ resource workbook 'Microsoft.Insights/workbooks@2022-04-01' = {
 }
 
 output ruleIds array = [
-  rule_malicious_model.id
-  rule_repeat_uploader.id
-  rule_unscanned_deployment.id
+  extensionResourceId(workspace.id, 'Microsoft.SecurityInsights/alertRules', modelWriteRuleName)
+  extensionResourceId(workspace.id, 'Microsoft.SecurityInsights/alertRules', repeatedWritesRuleName)
+  extensionResourceId(workspace.id, 'Microsoft.SecurityInsights/alertRules', deploymentReviewRuleName)
 ]
-output workbookId string = workbook.id
+output workbookId string = resourceId('Microsoft.Insights/workbooks', workbookName)

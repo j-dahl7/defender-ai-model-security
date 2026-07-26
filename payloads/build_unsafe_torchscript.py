@@ -1,45 +1,49 @@
-"""Build a TorchScript (.pt) file that uses unsafe pickle opcodes.
+"""Build an optional, explicitly gated unsafe PyTorch checkpoint.
 
-PyTorch's torch.save() uses pickle under the hood. An attacker can craft a
-.pt file containing a GLOBAL/REDUCE opcode sequence that invokes arbitrary
-Python functions on torch.load(). Defender for AI Services flags these
-opcodes even when they're wrapped in PyTorch's ZIP container.
-
-This payload wraps a malicious pickle inside a legitimate-looking state dict.
+The generated .pt file contains a pickle reducer that writes one fixed local
+sentinel under /tmp if deserialized. It performs no network access, but it is
+still a code-execution payload and must never be loaded outside a disposable
+lab. The default deploy does not install Torch, build this file, or register it.
 """
+
 from __future__ import annotations
 
 import os
-import pickle
 from pathlib import Path
 
-try:
-    import torch
-except ImportError as exc:  # pragma: no cover
-    raise SystemExit(
-        "torch is required. Install with: pip install torch --index-url https://download.pytorch.org/whl/cpu"
-    ) from exc
+from build_utils import atomic_artifact, require_unsafe_confirmation
+
+
+SENTINEL_COMMAND = (
+    "printf 'torch.load triggered bounded demo code execution\\n' "
+    "> /tmp/defender-ai-model-security-TORCH-PWNED"
+)
 
 
 class UnsafeOp:
     def __reduce__(self):
-        return (os.system, ("echo 'torch.load triggered RCE' > /tmp/defender-ai-model-security-TORCH-PWNED",))
+        return (os.system, (SENTINEL_COMMAND,))
 
 
 def main(out_dir: Path) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    require_unsafe_confirmation()
+    try:
+        import torch
+    except ImportError as exc:  # pragma: no cover - optional dependency
+        raise SystemExit(
+            "Torch is optional and must be reviewed and installed explicitly before building this sample."
+        ) from exc
 
-    # Build a state dict that looks like a normal PyTorch checkpoint.
     state_dict = {
         "model.fc.weight": torch.randn(10, 5),
         "model.fc.bias": torch.randn(10),
-        # The poisoned entry — torch.load() will unpickle this.
         "_metadata": UnsafeOp(),
     }
-
-    out_path = out_dir / "unsafe_torchscript.pt"
-    torch.save(state_dict, out_path)
-    print(f"Wrote {out_path} ({out_path.stat().st_size} bytes)")
+    out_path = out_dir.resolve(strict=False) / "unsafe_torchscript.pt"
+    with atomic_artifact(out_dir, out_path.name) as temporary:
+        torch.save(state_dict, temporary)
+    print(f"Wrote gated unsafe artifact {out_path} ({out_path.stat().st_size} bytes)")
+    print("Do not load it. Use a non-executing model scanner in a disposable lab.")
 
 
 if __name__ == "__main__":
