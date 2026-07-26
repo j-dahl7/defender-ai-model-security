@@ -17,7 +17,7 @@ set -euo pipefail
 
 LOCATION="${LOCATION:-eastus2}"
 RG="${RG:-ai-model-sec-lab-rg}"
-SENTINEL_WS_ID="${SENTINEL_WS_ID:-/subscriptions/<SUBSCRIPTION_ID>/resourceGroups/sentinel-urbac-lab-rg/providers/Microsoft.OperationalInsights/workspaces/sentinel-urbac-lab-law}"
+SENTINEL_WS_ID="${SENTINEL_WS_ID:?Set SENTINEL_WS_ID to your Sentinel workspace resource ID}"
 LAB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
 
