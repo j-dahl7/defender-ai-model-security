@@ -1,4 +1,10 @@
+<p align="center">
+  <a href="https://nineliveszerotrust.com/"><img src="https://raw.githubusercontent.com/j-dahl7/j-dahl7/7f740e91fb563554111dc37f13e59f8d0e969581/assets/nine-lives-banner.png" width="100%" alt="Nine Lives, Zero Trust — Curiosity Verified." /></a>
+</p>
+
 # Defender AI Model Security Lab
+
+[More cloud security labs from Nine Lives, Zero Trust](https://nineliveszerotrust.com/labs/)
 
 This is a **standalone security lab**. There is currently no published companion blog post, so it is intentionally omitted from the website's Labs catalog until a real companion article exists. Do not describe this repository as a companion lab or link it to an unpublished article.
 
