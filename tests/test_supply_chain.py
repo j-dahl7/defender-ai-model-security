@@ -18,6 +18,23 @@ class SupplyChainTests(unittest.TestCase):
         for action in uses:
             self.assertRegex(action, r"^[^@]+@[0-9a-f]{40}$")
 
+    #: First Azure/login release that sends the OIDC token to `az login` through
+    #: standard input. Earlier releases put it on the command line, which other
+    #: local users of a shared Linux runner can read.
+    MINIMUM_AZURE_LOGIN_VERSION = (3, 1, 1)
+
+    def test_azure_login_keeps_the_oidc_token_off_the_command_line(self) -> None:
+        workflow = Path(".github/workflows/model-scan.yml").read_text(encoding="utf-8")
+        login = re.search(
+            r"^\s*uses:\s*Azure/login@[0-9a-f]{40} # v(\d+)\.(\d+)\.(\d+)$",
+            workflow,
+            flags=re.MULTILINE,
+        )
+        self.assertIsNotNone(login, "the Azure login pin must name its exact release")
+        self.assertGreaterEqual(
+            tuple(int(part) for part in login.groups()), self.MINIMUM_AZURE_LOGIN_VERSION
+        )
+
     def test_installer_requires_https_and_checksum(self) -> None:
         installer = Path("scripts/install-defender-cli.sh").read_text(encoding="utf-8")
         for required in (
